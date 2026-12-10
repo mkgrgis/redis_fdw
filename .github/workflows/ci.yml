@@ -96,7 +96,14 @@ jobs:
             postgresql-client-${{ matrix.pg }} \
             valkey-server \
             valkey-tools \
-            libhiredis-dev
+            libhiredis-dev\
+            locales-all
+
+      - name: Generate some locales for encodings test
+        run: |
+          sudo locale-gen ja_JP.EUC-JP
+          sudo locale-gen ko_KR.EUC-KR
+          sudo locale-gen bg_BG
 
       - name: Provide the redis-cli name the test scripts expect
         run: sudo ln -sf "$(command -v valkey-cli)" /usr/local/bin/redis-cli
