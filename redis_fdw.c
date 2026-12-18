@@ -42,6 +42,7 @@
 #include "access/table.h"
 #include "access/xact.h"
 #include "catalog/indexing.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_extension.h"
 #include "catalog/pg_foreign_server.h"
 #include "catalog/pg_foreign_table.h"
@@ -1923,6 +1924,14 @@ redisIsValidOption(const char *option, Oid context)
 	return false;
 }
 
+static bool
+is_postgis_geometry(Oid typid)
+{
+    Oid geom_oid = TypenameGetTypid("geometry");
+
+    return OidIsValid(geom_oid) && typid == geom_oid;
+}
+
 /*
  * redisGetOptions
  *		Fetch the options for a redis_fdw foreign table.
@@ -2192,6 +2201,9 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 			if (member_ok && natts == 2 &&
 				classify_type(TupleDescAttr(tupdesc, 1)->atttypid) == REDIS_VAL_TEXT)
 				table_options->geo_ewkt = true;
+			else if (member_ok && natts == 2 &&
+         		is_postgis_geometry(TupleDescAttr(tupdesc, 1)->atttypid))
+				table_options->geo_ewkt = true;
 			else if (member_ok && natts == 3 &&
 					 TupleDescAttr(tupdesc, 1)->atttypid == FLOAT8OID &&
 					 TupleDescAttr(tupdesc, 2)->atttypid == FLOAT8OID)
@@ -2201,9 +2213,10 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 				table_close(rel, NoLock);
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("geo tables must have columns (text, text) for an "
-								"EWKT point, or (text, double precision, double "
-								"precision) for latitude/longitude")));
+						  errmsg("geo tables must have columns (text, text) for an "
+                    			 "EWKT point, (text, geometry) for PostGIS geometry, "
+                    			 "or (text, double precision, double precision) for "
+                    			 "latitude/longitude")));
 			}
 		}
 
