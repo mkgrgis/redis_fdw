@@ -352,7 +352,7 @@ typedef struct RedisFdwModifyState
  * Measured on Valkey 8.1.1 over a 200,000-key database, walking the cursor to
  * completion with a MATCH that one key satisfies:
  *
- *		COUNT     calls   total     worst single call
+ *		 COUNT    calls    total     worst single call
  *		  1000      200    398ms                 2ms
  *		  5000       40     88ms                   -
  *		 10000       20     47ms                   -
@@ -670,6 +670,9 @@ static void redis_geo_fill_missing_coords(redisContext *context,
 static char *redis_format_ewkt_point(const char *long_str, const char *lat_str);
 static void redis_fetch_geo_positions(RedisFdwExecutionState *festate);
 static void redis_parse_ewkt_point(const char *text,
+								   char **lon, size_t *lon_len,
+								   char **lat, size_t *lat_len);
+static bool redis_parse_ewkb_point(const char *hex_ewkb,
 								   char **lon, size_t *lon_len,
 								   char **lat, size_t *lat_len);
 static void redis_check_geo_coords(const char *lon, size_t lon_len,
@@ -1927,9 +1930,9 @@ redisIsValidOption(const char *option, Oid context)
 static bool
 is_postgis_geometry(Oid typid)
 {
-    Oid geom_oid = TypenameGetTypid("geometry");
+	Oid geom_oid = TypenameGetTypid("geometry");
 
-    return OidIsValid(geom_oid) && typid == geom_oid;
+	return OidIsValid(geom_oid) && typid == geom_oid;
 }
 
 /*
@@ -2202,7 +2205,7 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 				classify_type(TupleDescAttr(tupdesc, 1)->atttypid) == REDIS_VAL_TEXT)
 				table_options->geo_ewkt = true;
 			else if (member_ok && natts == 2 &&
-         		is_postgis_geometry(TupleDescAttr(tupdesc, 1)->atttypid))
+				is_postgis_geometry(TupleDescAttr(tupdesc, 1)->atttypid))
 				table_options->geo_ewkt = true;
 			else if (member_ok && natts == 3 &&
 					 TupleDescAttr(tupdesc, 1)->atttypid == FLOAT8OID &&
@@ -2214,9 +2217,9 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						  errmsg("geo tables must have columns (text, text) for an "
-                    			 "EWKT point, (text, geometry) for PostGIS geometry, "
-                    			 "or (text, double precision, double precision) for "
-                    			 "latitude/longitude")));
+								 "EWKT point, (text, geometry) for PostGIS geometry, "
+								 "or (text, double precision, double precision) for "
+								 "latitude/longitude")));
 			}
 		}
 
@@ -5627,13 +5630,29 @@ redisExecForeignInsert(EState *estate,
 
 					if (fmstate->geo_ewkt)
 					{
-						char	   *point_text = fmstate->val_types[1] == REDIS_VAL_TEXT ?
+						char	   *point_data = fmstate->val_types[1] == REDIS_VAL_TEXT ?
 							TextDatumGetCString(extra) :
 							OutputFunctionCall(&fmstate->p_flinfo[1], extra);
 
-						redis_parse_ewkt_point(point_text,
+						// Skip leading whitespace
+						while (*point_data && isspace((unsigned char)*point_data)) {
+							point_data++;
+						}
+
+						// WKT/EWKT always begins with an alphabetic character (e.g., 'P', 'L', 'S')
+						// EWKB hex always begins with '0' ("00" or "01")
+						if (isalpha((unsigned char)*point_data) != 0)
+						{
+						redis_parse_ewkt_point(point_data,
 												&long_data, &long_len,
 												&lat_data, &lat_len);
+						}
+						else
+						{
+						redis_parse_ewkb_point(point_data,
+												&long_data, &long_len,
+												&lat_data, &lat_len);
+						}
 					}
 					else
 					{
@@ -6285,6 +6304,181 @@ redis_parse_ewkt_point(const char *text,
 	*lat = palloc(64);
 	snprintf(*lat, 64, "%.17g", latdbl);
 	*lat_len = strlen(*lat);
+}
+
+#define EWKB_POINT_TYPE 0x00000001
+#define EWKB_SRID_FLAG  0x20000000
+#define EWKB_Z_FLAG     0x80000000
+#define EWKB_M_FLAG     0x40000000
+
+static uint32_t swap32(uint32_t val) {
+	return ((val >> 24) & 0x000000FFU) |
+		   ((val << 8)  & 0x00FF0000U) |
+		   ((val >> 8)  & 0x0000FF00U) |
+		   ((val << 24) & 0xFF000000U);
+}
+
+static uint64_t swap64(uint64_t val) {
+	return ((val & 0x00000000000000FFULL) << 56) |
+		   ((val & 0x000000000000FF00ULL) << 40) |
+		   ((val & 0x0000000000FF0000ULL) << 24) |
+		   ((val & 0x00000000FF000000ULL) << 8)  |
+		   ((val & 0x000000FF00000000ULL) >> 8)  |
+		   ((val & 0x0000FF0000000000ULL) >> 24) |
+		   ((val & 0x00FF000000000000ULL) >> 40) |
+		   ((val & 0xFF00000000000000ULL) >> 56);
+}
+
+static int hex_val(char c) {
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+static bool hex_to_bytes(const char *hex, size_t hex_len, uint8_t *out) {
+	for (size_t i = 0; i < hex_len / 2; i++) {
+		int hi = hex_val(hex[2 * i]);
+		int lo = hex_val(hex[2 * i + 1]);
+		if (hi < 0 || lo < 0) return false;
+		out[i] = (uint8_t)((hi << 4) | lo);
+	}
+	return true;
+}
+
+static bool is_host_little_endian(void) {
+	uint16_t x = 1;
+	return *((uint8_t *)&x) == 1;
+}
+
+/*
+ * Validates a hex-encoded EWKB string for a POINT geometry and formats
+ * lon and lat into newly allocated strings (caller must free *lon and *lat).
+ *
+ * Returns true on success, false if invalid or allocation fails.
+ */
+bool redis_parse_ewkb_point(const char *hex_ewkb,
+							  char **lon, size_t *lon_len,
+							  char **lat, size_t *lat_len) {
+	char tmp_lon[64];
+	char tmp_lat[64];
+	uint8_t buf[41];
+	uint32_t geom_type;
+	char *out_lon = NULL;
+	char *out_lat = NULL;
+	uint64_t raw_x, raw_y;
+	double d_lon, d_lat;
+	int n_lon;
+	int n_lat;
+	bool need_swap = false;
+	size_t offset = 5;
+	size_t hex_len = 0;
+	size_t expected_len = 0;
+
+	if (lon) *lon = NULL;
+	if (lon_len) *lon_len = 0;
+	if (lat) *lat = NULL;
+	if (lat_len) *lat_len = 0;
+
+	if (!hex_ewkb || !lon || !lon_len || !lat || !lat_len) {
+		return false;
+	}
+
+	/* Strip optional '\x' or '0x' prefix */
+	if ((hex_ewkb[0] == '\\' || hex_ewkb[0] == '0') &&
+		(hex_ewkb[1] == 'x'  || hex_ewkb[1] == 'X')) {
+		hex_ewkb += 2;
+	}
+
+	hex_len = strlen(hex_ewkb);
+
+	/* 2D Point without SRID = 21 bytes (42 hex); 4D Point with SRID = 41 bytes (82 hex) */
+	if (hex_len % 2 != 0 || hex_len < 42 || hex_len > 82) {
+		return false;
+	}
+
+	if (!hex_to_bytes(hex_ewkb, hex_len, buf)) {
+		return false;
+	}
+
+	/* 1. Validate endianness byte (0x00 = Big Endian, 0x01 = Little Endian) */
+	if (buf[0] != 0x00 && buf[0] != 0x01) {
+		return false;
+	}
+	need_swap = ((buf[0] == 0x01) != is_host_little_endian());
+
+	/* 2. Parse geometry type and flags */
+	memcpy(&geom_type, buf + 1, 4);
+	if (need_swap) geom_type = swap32(geom_type);
+
+	bool has_srid = (geom_type & EWKB_SRID_FLAG) != 0;
+	bool has_z    = (geom_type & EWKB_Z_FLAG) != 0;
+	bool has_m    = (geom_type & EWKB_M_FLAG) != 0;
+
+	if ((geom_type & 0x0FFFFFFF) != EWKB_POINT_TYPE) {
+		return false;
+	}
+
+	/* 3. Verify exact byte length matches flags */
+	expected_len = 1 + 4 + (has_srid ? 4 : 0) + 16 + (has_z ? 8 : 0) + (has_m ? 8 : 0);
+	if ((hex_len / 2) != expected_len) {
+		return false;
+	}
+
+	/* 4. Parse SRID if present */
+	if (has_srid) {
+/*		int32_t srid = 0;
+		uint32_t raw_srid;
+		memcpy(&raw_srid, buf + offset, 4);
+		if (need_swap) raw_srid = swap32(raw_srid);
+		srid = (int32_t)raw_srid;
+		(void)srid; // use srid */
+		offset += 4;
+	}
+
+	/* 5. Extract X (lon) and Y (lat) */
+	memcpy(&raw_x, buf + offset, 8);
+	memcpy(&raw_y, buf + offset + 8, 8);
+
+	if (need_swap) {
+		raw_x = swap64(raw_x);
+		raw_y = swap64(raw_y);
+	}
+
+	memcpy(&d_lon, &raw_x, 8);
+	memcpy(&d_lat, &raw_y, 8);
+
+	if (!isfinite(d_lon) || !isfinite(d_lat)) {
+		return false;
+	}
+
+	/* 6. Format doubles to allocated strings (%.15g preserves full IEEE-754 precision cleanly) */
+	n_lon = snprintf(tmp_lon, sizeof(tmp_lon), "%.15g", d_lon);
+	n_lat = snprintf(tmp_lat, sizeof(tmp_lat), "%.15g", d_lat);
+
+	if (n_lon < 0 || (size_t)n_lon >= sizeof(tmp_lon) ||
+		n_lat < 0 || (size_t)n_lat >= sizeof(tmp_lat)) {
+		return false;
+	}
+
+	out_lon = (char *)malloc((size_t)n_lon + 1);
+	if (!out_lon) return false;
+
+	out_lat = (char *)malloc((size_t)n_lat + 1);
+	if (!out_lat) {
+		free(out_lon);
+		return false;
+	}
+
+	memcpy(out_lon, tmp_lon, (size_t)n_lon + 1);
+	memcpy(out_lat, tmp_lat, (size_t)n_lat + 1);
+
+	*lon = out_lon;
+	*lon_len = (size_t)n_lon;
+	*lat = out_lat;
+	*lat_len = (size_t)n_lat;
+
+	return true;
 }
 
 /*
