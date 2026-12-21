@@ -671,12 +671,15 @@ static char *redis_format_ewkt_point(const char *long_str, const char *lat_str);
 static void redis_fetch_geo_positions(RedisFdwExecutionState *festate);
 static void redis_parse_ewkt_point(const char *text,
 								   char **lon, size_t *lon_len,
-								   char **lat, size_t *lat_len);
+								   char **lat, size_t *lat_len,
+								   int32_t *srid);
 static bool redis_parse_ewkb_point(const char *hex_ewkb,
 								   char **lon, size_t *lon_len,
-								   char **lat, size_t *lat_len);
+								   char **lat, size_t *lat_len,
+								   int32_t *srid);
 static void redis_check_geo_coords(const char *lon, size_t lon_len,
-								   const char *lat, size_t lat_len);
+								   const char *lat, size_t lat_len,
+								   const int32_t srid);
 
 /* Connection cache functions */
 static void redis_conn_cache_init(void);
@@ -5625,6 +5628,7 @@ redisExecForeignInsert(EState *estate,
 							   *long_data;
 					size_t		lat_len,
 								long_len;
+					int32_t		srid = 0;
 					const char *argv[5];
 					size_t		argvlen[5];
 
@@ -5645,13 +5649,15 @@ redisExecForeignInsert(EState *estate,
 						{
 						redis_parse_ewkt_point(point_data,
 												&long_data, &long_len,
-												&lat_data, &lat_len);
+												&lat_data, &lat_len,
+												&srid);
 						}
 						else
 						{
 						redis_parse_ewkb_point(point_data,
 												&long_data, &long_len,
-												&lat_data, &lat_len);
+												&lat_data, &lat_len,
+												&srid);
 						}
 					}
 					else
@@ -5664,7 +5670,7 @@ redisExecForeignInsert(EState *estate,
 											(const char **) &long_data, &long_len);
 					}
 
-					redis_check_geo_coords(long_data, long_len, lat_data, lat_len);
+					redis_check_geo_coords(long_data, long_len, lat_data, lat_len, srid);
 
 					/* GEOADD key longitude latitude member */
 					argv[0] = "GEOADD";
@@ -6128,6 +6134,8 @@ redisExecForeignDelete(EState *estate,
 	return slot;
 }
 
+#define REDIS_GEO_SRID		4326
+
 /*
  * redis_geo_fill_missing_coords
  *		If either lat or lon is not already set (i.e. that coordinate wasn't
@@ -6216,7 +6224,7 @@ redis_format_ewkt_point(const char *long_str, const char *lat_str)
 	size_t		len = strlen(long_str) + strlen(lat_str) + 32;
 	char	   *result = palloc(len);
 
-	snprintf(result, len, "SRID=4326;POINT(%s %s)", long_str, lat_str);
+	snprintf(result, len, "SRID=%d;POINT(%s %s)", REDIS_GEO_SRID, long_str, lat_str);
 	return result;
 }
 
@@ -6230,7 +6238,8 @@ redis_format_ewkt_point(const char *long_str, const char *lat_str)
 static void
 redis_parse_ewkt_point(const char *text,
 					   char **lon, size_t *lon_len,
-					   char **lat, size_t *lat_len)
+					   char **lat, size_t *lat_len,
+					   int32_t *srid)
 {
 	const char *p = text;
 	char	   *endptr;
@@ -6242,18 +6251,13 @@ redis_parse_ewkt_point(const char *text,
 
 	if (pg_strncasecmp(p, "SRID=", 5) == 0)
 	{
-		long		srid;
 
 		p += 5;
-		srid = strtol(p, &endptr, 10);
+		*srid = strtol(p, &endptr, 10);
 		if (endptr == p || *endptr != ';')
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
 					 errmsg("invalid geo point value: \"%s\"", text)));
-		if (srid != 4326)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("unsupported SRID %ld in geo point value: only 4326 is supported", srid)));
 		p = endptr + 1;
 		while (isspace((unsigned char) *p))
 			p++;
@@ -6359,7 +6363,9 @@ static bool is_host_little_endian(void) {
  */
 bool redis_parse_ewkb_point(const char *hex_ewkb,
 							  char **lon, size_t *lon_len,
-							  char **lat, size_t *lat_len) {
+							  char **lat, size_t *lat_len,
+							  int32_t *srid)
+{
 	char tmp_lon[64];
 	char tmp_lat[64];
 	uint8_t buf[41];
@@ -6395,15 +6401,24 @@ bool redis_parse_ewkb_point(const char *hex_ewkb,
 
 	/* 2D Point without SRID = 21 bytes (42 hex); 4D Point with SRID = 41 bytes (82 hex) */
 	if (hex_len % 2 != 0 || hex_len < 42 || hex_len > 82) {
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+				 errmsg("invalid ewkb length of point value: \"%.64s\" : %ld", hex_ewkb, hex_len)));
 		return false;
 	}
 
 	if (!hex_to_bytes(hex_ewkb, hex_len, buf)) {
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+				 errmsg("invalid ewkb point value: \"%.64s\"", hex_ewkb)));
 		return false;
 	}
 
 	/* 1. Validate endianness byte (0x00 = Big Endian, 0x01 = Little Endian) */
 	if (buf[0] != 0x00 && buf[0] != 0x01) {
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+				 errmsg("invalid ewkb endian code in point value: \"%.64s\"", hex_ewkb)));
 		return false;
 	}
 	need_swap = ((buf[0] == 0x01) != is_host_little_endian());
@@ -6417,23 +6432,27 @@ bool redis_parse_ewkb_point(const char *hex_ewkb,
 	has_m    = (geom_type & EWKB_M_FLAG) != 0;
 
 	if ((geom_type & 0x0FFFFFFF) != EWKB_POINT_TYPE) {
+			ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+				 errmsg("ewkb is not a point: \"%.64s\"", hex_ewkb)));
 		return false;
 	}
 
 	/* 3. Verify exact byte length matches flags */
 	expected_len = 1 + 4 + (has_srid ? 4 : 0) + 16 + (has_z ? 8 : 0) + (has_m ? 8 : 0);
 	if ((hex_len / 2) != expected_len) {
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+				 errmsg("wrong ewkb length is encoded for \"%.64s\" : %ld != %ld ", hex_ewkb, hex_len / 2, expected_len)));
 		return false;
 	}
 
 	/* 4. Parse SRID if present */
 	if (has_srid) {
-/*		int32_t srid = 0;
 		uint32_t raw_srid;
 		memcpy(&raw_srid, buf + offset, 4);
 		if (need_swap) raw_srid = swap32(raw_srid);
-		srid = (int32_t)raw_srid;
-		(void)srid; // use srid */
+		*srid = (int32_t)raw_srid;
 		offset += 4;
 	}
 
@@ -6450,6 +6469,9 @@ bool redis_parse_ewkb_point(const char *hex_ewkb,
 	memcpy(&d_lat, &raw_y, 8);
 
 	if (!isfinite(d_lon) || !isfinite(d_lat)) {
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+				 errmsg("wrong ewkb point infinite coordinate for \"%.64s\"", hex_ewkb)));
 		return false;
 	}
 
@@ -6499,7 +6521,8 @@ bool redis_parse_ewkb_point(const char *hex_ewkb,
  */
 static void
 redis_check_geo_coords(const char *lon, size_t lon_len,
-					   const char *lat, size_t lat_len)
+					   const char *lat, size_t lat_len,
+					   const int32_t srid)
 {
 	char	   *lonstr = pnstrdup(lon, lon_len);
 	char	   *latstr = pnstrdup(lat, lat_len);
@@ -6510,6 +6533,10 @@ redis_check_geo_coords(const char *lon, size_t lon_len,
 	bool		lonok = lonend != lonstr && *lonend == '\0';
 	bool		latok = latend != latstr && *latend == '\0';
 
+	if (srid != REDIS_GEO_SRID)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("unsupported SRID %d in geo point value: only %d is supported", srid, REDIS_GEO_SRID)));
 	if ((lonok && isnan(londbl)) || (latok && isnan(latdbl)))
 		ereport(ERROR,
 				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
@@ -6748,6 +6775,7 @@ redisExecForeignUpdate(EState *estate,
 	char	   *newlong = NULL;		/* singleton geo longitude */
 	size_t		newlong_len = 0;
 	bool		isNull;
+	int32_t		newsrid;
 	ListCell   *lc = NULL;
 	int			flslot = 1;
 	int			nitems = 0;
@@ -6856,7 +6884,8 @@ redisExecForeignUpdate(EState *estate,
 
 			redis_parse_ewkt_point(point_text,
 									&newlong, &newlong_len,
-									&newlat, &newlat_len);
+									&newlat, &newlat_len,
+									&newsrid);
 		}
 		else if (fmstate->table_type == PG_REDIS_GEO_TABLE)
 		{
@@ -7238,7 +7267,8 @@ redisExecForeignUpdate(EState *estate,
 						 */
 
 						redis_check_geo_coords(newlong, newlong_len,
-											   newlat, newlat_len);
+											   newlat, newlat_len,
+											   REDIS_GEO_SRID);
 
 						/* GEOADD key longitude latitude member */
 						argv[0] = "GEOADD";
@@ -7381,7 +7411,9 @@ redisExecForeignUpdate(EState *estate,
 											  &newlat, &newlat_len,
 											  &newlong, &newlong_len);
 
-				redis_check_geo_coords(newlong, newlong_len, newlat, newlat_len);
+				redis_check_geo_coords(newlong, newlong_len,
+									   newlat, newlat_len,
+									   REDIS_GEO_SRID);
 
 				/* GEOADD key longitude latitude member (overwrites in place) */
 				argv[0] = "GEOADD";
