@@ -6374,6 +6374,7 @@ bool redis_parse_ewkb_point(const char *hex_ewkb,
 	size_t offset = 5;
 	size_t hex_len = 0;
 	size_t expected_len = 0;
+	bool has_srid, has_z, has_m;
 
 	if (lon) *lon = NULL;
 	if (lon_len) *lon_len = 0;
@@ -6411,9 +6412,9 @@ bool redis_parse_ewkb_point(const char *hex_ewkb,
 	memcpy(&geom_type, buf + 1, 4);
 	if (need_swap) geom_type = swap32(geom_type);
 
-	bool has_srid = (geom_type & EWKB_SRID_FLAG) != 0;
-	bool has_z    = (geom_type & EWKB_Z_FLAG) != 0;
-	bool has_m    = (geom_type & EWKB_M_FLAG) != 0;
+	has_srid = (geom_type & EWKB_SRID_FLAG) != 0;
+	has_z    = (geom_type & EWKB_Z_FLAG) != 0;
+	has_m    = (geom_type & EWKB_M_FLAG) != 0;
 
 	if ((geom_type & 0x0FFFFFFF) != EWKB_POINT_TYPE) {
 		return false;
@@ -6461,12 +6462,12 @@ bool redis_parse_ewkb_point(const char *hex_ewkb,
 		return false;
 	}
 
-	out_lon = (char *)malloc((size_t)n_lon + 1);
+	out_lon = (char *)palloc((size_t)n_lon + 1);
 	if (!out_lon) return false;
 
-	out_lat = (char *)malloc((size_t)n_lat + 1);
+	out_lat = (char *)palloc((size_t)n_lat + 1);
 	if (!out_lat) {
-		free(out_lon);
+		pfree(out_lon);
 		return false;
 	}
 
